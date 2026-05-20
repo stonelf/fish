@@ -3,6 +3,7 @@ import os
 from threading import Event, Lock
 from typing import Optional
 
+import torch
 from pydantic import BaseModel
 from robyn import Robyn, Response, StreamingResponse, Headers
 
@@ -150,6 +151,7 @@ def create_app(engine, password=None):
     @app.options("/translate/v1/batch-translate")
     @app.options("/FIM/v1/batch-FIM")
     @app.options("/state/chat/completions")
+    @app.options("/state/forward_batch")
     @app.options("/multi_state/chat/completions")
     @app.options("/big_batch/completions")
     @app.options("/big_batch/completions-status")
@@ -585,6 +587,101 @@ def create_app(engine, password=None):
         return Response(
             status_code=200,
             description=json.dumps(response, ensure_ascii=False),
+            headers={"Content-Type": "application/json"},
+        )
+
+    @app.post("/state/forward_batch")
+    async def state_forward_batch(request):
+        """批量 forward-only：对多个 session 的 state 执行同一段文本的 forward。
+
+        用于 State 广播：所有听众的 state 并行处理同一段发言/会议纪要。
+        不采样、不生成，只更新 state 的隐藏表示。
+
+        Request body:
+            contents: [text_to_broadcast]  — 单段文本
+            session_ids: [uuid-a, uuid-b]  — 要更新的 session 列表
+            password: str (optional)
+        """
+        body = json.loads(request.body)
+
+        if password and body.get("password") != password:
+            return Response(
+                status_code=401,
+                description=json.dumps({"error": "Unauthorized"}),
+                headers={"Content-Type": "application/json"},
+            )
+
+        contents = body.get("contents", [])
+        session_ids = body.get("session_ids", [])
+
+        if not contents or not session_ids:
+            return Response(
+                status_code=400,
+                description=json.dumps({"error": "contents and session_ids are required"}),
+                headers={"Content-Type": "application/json"},
+            )
+
+        prompt = contents[0]
+        if not prompt:
+            return Response(
+                status_code=400,
+                description=json.dumps({"error": "empty content"}),
+                headers={"Content-Type": "application/json"},
+            )
+
+        tokens = engine.tokenizer.encode(prompt)
+        state_manager = get_state_manager()
+
+        # 加载所有 session 的 state
+        states = []
+        valid_ids = []
+        for sid in session_ids:
+            state = state_manager.get_state(sid)
+            if state is None:
+                print(f"[forward_batch] session not found: {sid}")
+                continue
+            states.append(state)
+            valid_ids.append(sid)
+
+        if not states:
+            return Response(
+                status_code=400,
+                description=json.dumps({"error": "no valid sessions found"}),
+                headers={"Content-Type": "application/json"},
+            )
+
+        bsz = len(states)
+
+        # 单 state → batch state
+        # state[0]: (n_layer, 2, n_embd) → (n_layer, 2, bsz, n_embd)
+        state0 = torch.cat([s[0].unsqueeze(2) for s in states], dim=2)
+        # state[1]: (n_layer, hh, hs, hs) → (n_layer, bsz, hh, hs, hs)
+        state1 = torch.cat([s[1].unsqueeze(1) for s in states], dim=1)
+        # state[2]: scalar → (bsz,)
+        state2 = torch.stack([s[2].view(-1) for s in states]).view(-1)
+
+        batch_state = [state0, state1, state2]
+
+        # 所有 state 共享同一段 tokens
+        batch_prompts = [tokens] * bsz
+
+        # forward_batch 就地更新 batch_state
+        with torch.no_grad():
+            engine.model.forward_batch(batch_prompts, batch_state)
+
+        # 拆回单 state 并保存
+        for i, sid in enumerate(valid_ids):
+            restored = [
+                batch_state[0][:, :, i, :].clone(),        # (n_layer, 2, n_embd)
+                batch_state[1][:, i, :, :, :].clone(),     # (n_layer, hh, hs, hs)
+                batch_state[2][i].clone(),                  # scalar
+            ]
+            state_manager.put_state(sid, restored)
+
+        print(f"[forward_batch] updated {len(valid_ids)}/{len(session_ids)} sessions")
+        return Response(
+            status_code=200,
+            description=json.dumps({"status": "ok", "updated": len(valid_ids)}),
             headers={"Content-Type": "application/json"},
         )
 
