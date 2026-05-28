@@ -160,7 +160,16 @@ class RWKV_x070(MyModule):
         args.head_size = 64
         self.eval()
         
-        self.z = torch.load(args.MODEL_NAME + '.pth', map_location='cpu')
+        # 优先加载 safetensors（mmap 友好，无需大内存加载）
+        st_path = args.MODEL_NAME + '.safetensors'
+        if os.path.exists(st_path):
+            from safetensors import safe_open
+            self.z = {}
+            with safe_open(st_path, framework='pt', device='cpu') as f:
+                for k in f.keys():
+                    self.z[k] = f.get_tensor(k)
+        else:
+            self.z = torch.load(args.MODEL_NAME + '.pth', map_location='cpu')
         z = self.z
         self.n_head, self.head_size = z['blocks.0.att.r_k'].shape
         args.n_embd = self.n_head * self.head_size
